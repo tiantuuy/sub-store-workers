@@ -1,0 +1,412 @@
+name: Sync Upstream Sub-Store
+
+on:
+  schedule:
+    # 每周四 UTC 16:00 = 北京周五 00:00
+    - cron: '0 16 * * 4'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制部署（即使无更新）'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      # 1. Checkout Workers
+      - name: Checkout sub-store-workers
+        uses: actions/checkout@v7
+        with:
+          path: sub-store-workers
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 2. Checkout upstream
+      - name: Checkout Sub-Store upstream
+        uses: actions/checkout@v7
+        with:
+          repository: sub-store-org/Sub-Store
+          path: Sub-Store
+          fetch-depth: 1
+
+      # 3. Read upstream version and SHA
+      - name: Get upstream version
+        id: upstream
+        working-directory: Sub-Store
+        run: |
+          SHA=$(git rev-parse HEAD)
+          VERSION=$(node -p "require('./backend/package.json').version")
+
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          echo "Upstream: $VERSION ($SHA)"
+
+      # 4. Read last synced SHA
+      - name: Read last synced version
+        id: last
+        working-directory: sub-store-workers
+        run: |
+          if [ -f .upstream-sha ]; then
+            LAST=$(cat .upstream-sha)
+          else
+            LAST="none"
+          fi
+
+          echo "sha=$LAST" >> "$GITHUB_OUTPUT"
+          echo "Last synced: $LAST"
+
+      # 5. Check update
+      - name: Check if update needed
+        id: check
+        run: |
+          if [ "${{ steps.upstream.outputs.sha }}" = "${{ steps.last.outputs.sha }}" ] \
+             && [ "${{ inputs.force }}" != "true" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "No update needed"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "Update needed"
+          fi
+
+      # 6. Setup Node
+      - name: Setup Node
+        if: steps.check.outputs.needed == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: sub-store-workers/package-lock.json
+
+      # 7. Enable Corepack
+      - name: Enable corepack
+        if: steps.check.outputs.needed == 'true'
+        run: corepack enable
+
+      # 8. Configure upstream pnpm
+      - name: Configure upstream pnpm build scripts
+        if: steps.check.outputs.needed == 'true'
+        working-directory: Sub-Store/backend
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+
+          const file = 'pnpm-workspace.yaml';
+          const approved = ['core-js', 'esbuild', 'nodemon'];
+
+          let text = fs.existsSync(file)
+            ? fs.readFileSync(file, 'utf8')
+            : '';
+
+          text = text.replace(
+            /^onlyBuiltDependencies:\n(?:[ \t].*(?:\n|$))*/m,
+            ''
+          );
+
+          if (!/^packages:/m.test(text)) {
+            text = `packages:\n  - .\n${text.trim() ? `\n${text.trimStart()}` : ''}`;
+          }
+
+          if (!/^allowBuilds:/m.test(text)) {
+            text = `${text.replace(/\s*$/, '')}\nallowBuilds:\n`;
+          }
+
+          for (const name of approved) {
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const pattern = new RegExp(`^(\\s*${escaped}\\s*:\\s*).*$`, 'm');
+
+            if (pattern.test(text)) {
+              text = text.replace(pattern, `$1true`);
+            } else {
+              text = text.replace(
+                /^allowBuilds:\n/m,
+                `allowBuilds:\n  ${name}: true\n`
+              );
+            }
+          }
+
+          fs.writeFileSync(file, text);
+          NODE
+
+          cat pnpm-workspace.yaml
+
+      # 9. Install upstream dependencies
+      - name: Install upstream deps
+        if: steps.check.outputs.needed == 'true'
+        working-directory: Sub-Store/backend
+        run: pnpm install --no-frozen-lockfile
+
+      # 10. Upstream tests
+      - name: Run upstream tests
+        if: steps.check.outputs.needed == 'true'
+        working-directory: Sub-Store/backend
+        run: pnpm test
+
+      # 11. Install Workers dependencies
+      - name: Install workers deps
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: npm ci
+
+      # 12. Diagnose compatibility
+      - name: Check token compatibility
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: |
+          echo "=== Checking consumeShareTokenForRequest ==="
+
+          echo "=== Upstream references ==="
+          grep -R -n "consumeShareTokenForRequest" \
+            ../Sub-Store/backend/src/restful/ || true
+
+          echo "=== Workers override references ==="
+          grep -R -n "consumeShareTokenForRequest" \
+            src/restful/ || true
+
+          echo "=== token.js exports ==="
+          grep -nE 'export .*function|export .*const|export \{' \
+            src/restful/token.js || true
+
+          if ! grep -q "consumeShareTokenForRequest" \
+            src/restful/token.js; then
+            echo "::warning::Workers token.js may not implement consumeShareTokenForRequest"
+            echo "::warning::Check src/restful/token.js compatibility before deployment"
+          fi
+
+      # 13. Workers tests
+      - name: Run workers tests
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: npm test
+
+      # 14. Build
+      - name: Build worker
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: npm run build
+
+      # 15. Bundle size
+      - name: Check worker bundle size
+        if: steps.check.outputs.needed == 'true'
+        id: size
+        working-directory: sub-store-workers
+        run: |
+          BYTES=$(stat -c %s dist/worker.js)
+          KB=$(awk "BEGIN {printf \"%.1f\", $BYTES/1024}")
+          MB=$(awk "BEGIN {printf \"%.2f\", $BYTES/1024/1024}")
+
+          GZIP_BYTES=$(gzip -c dist/worker.js | wc -c)
+          GZIP_KB=$(awk "BEGIN {printf \"%.1f\", $GZIP_BYTES/1024}")
+
+          echo "bytes=$BYTES" >> "$GITHUB_OUTPUT"
+          echo "kb=$KB" >> "$GITHUB_OUTPUT"
+          echo "mb=$MB" >> "$GITHUB_OUTPUT"
+          echo "gzip_kb=$GZIP_KB" >> "$GITHUB_OUTPUT"
+
+          echo "Worker raw: ${KB} KB (${MB} MB)"
+          echo "Worker gzip: ${GZIP_KB} KB"
+
+          HARD_LIMIT=$((10 * 1024 * 1024))
+
+          if [ "$GZIP_BYTES" -gt "$HARD_LIMIT" ]; then
+            echo "::error::Worker exceeds Cloudflare 10 MiB hard limit"
+            exit 1
+          fi
+
+          FREE_LIMIT=$((3 * 1024 * 1024))
+
+          if [ "$GZIP_BYTES" -gt "$FREE_LIMIT" ]; then
+            echo "::warning::Worker exceeds free tier 3 MiB gzip limit"
+          fi
+
+      # 16. Generate Wrangler config
+      - name: Generate wrangler.toml
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: |
+          cat > wrangler.toml <<'TOML'
+          name = "sub-store-workers"
+          main = "dist/worker.js"
+          compatibility_date = "2024-09-23"
+          compatibility_flags = ["nodejs_compat"]
+
+          [[kv_namespaces]]
+          binding = "SUB_STORE_DATA"
+          id = "__KV_ID__"
+
+          [triggers]
+          crons = ["55 15 * * *"]
+
+          [vars]
+          SCRIPT_ENGINE = "quickjs"
+          SUB_STORE_BACKEND_CUSTOM_NAME = "Workers"
+          SUB_STORE_BACKEND_CUSTOM_ICON = "https://cdn.jsdelivr.net/gh/Yu9191/sub-store-workers@main/png/cloudflare.png"
+          TOML
+
+          sed -i "s/__KV_ID__/${{ secrets.KV_NAMESPACE_ID }}/" wrangler.toml
+
+          cat wrangler.toml
+
+      # 17. Deploy Workers
+      - name: Deploy Workers
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+
+      # 18. Prepare Pages
+      - name: Prepare Pages bundle
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: |
+          mkdir -p pages-dist
+          cp dist/worker.js pages-dist/_worker.js
+          cp dist/quickjs.wasm pages-dist/quickjs.wasm
+
+      # 19. Deploy Pages
+      - name: Deploy Pages
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler pages deploy pages-dist \
+            --project-name "${{ secrets.PAGES_PROJECT_NAME }}" \
+            --branch main \
+            --commit-message "upstream ${{ steps.upstream.outputs.version }}" \
+            --commit-dirty=true
+
+      # 20. Configure Pages environment
+      - name: Set Pages environment variables
+        if: steps.check.outputs.needed == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT_NAME: ${{ secrets.PAGES_PROJECT_NAME }}
+        run: |
+          RESP=$(curl -s -X PATCH \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT_NAME}" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "deployment_configs": {
+                "production": {
+                  "env_vars": {
+                    "SCRIPT_ENGINE": {
+                      "value": "quickjs",
+                      "type": "plain_text"
+                    }
+                  }
+                }
+              }
+            }')
+
+          SUCCESS=$(echo "$RESP" | jq -r '.success // false')
+
+          if [ "$SUCCESS" = "true" ]; then
+            echo "Pages environment configured"
+          else
+            echo "::warning::Pages environment configuration failed"
+            echo "$RESP" | jq -r '.errors // []'
+          fi
+
+      # 21. Health check
+      - name: Health check
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          URL="https://sub-store-workers.${{ secrets.WORKERS_SUBDOMAIN }}.workers.dev"
+
+          for i in 1 2 3; do
+            sleep 10
+
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL/")
+
+            echo "Attempt $i: HTTP $CODE"
+
+            if [ "$CODE" = "200" ] || \
+               [ "$CODE" = "302" ] || \
+               [ "$CODE" = "404" ]; then
+              echo "Worker is alive"
+              exit 0
+            fi
+          done
+
+          echo "Worker health check failed"
+          exit 1
+
+      # 22. Job summary
+      - name: Write job summary
+        if: always() && steps.check.outputs.needed == 'true'
+        run: |
+          {
+            echo "## Sub-Store Workers Sync"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Upstream version | ${{ steps.upstream.outputs.version }} |"
+            echo "| Upstream SHA | ${{ steps.upstream.outputs.sha }} |"
+            echo "| Previous SHA | ${{ steps.last.outputs.sha }} |"
+            echo "| Worker raw | ${{ steps.size.outputs.kb }} KB |"
+            echo "| Worker gzip | ${{ steps.size.outputs.gzip_kb }} KB |"
+            echo ""
+            if [ "${{ steps.last.outputs.sha }}" != "none" ] \
+              && [ "${{ steps.last.outputs.sha }}" != "${{ steps.upstream.outputs.sha }}" ]; then
+              echo "**Diff:** https://github.com/sub-store-org/Sub-Store/compare/${{ steps.last.outputs.sha }}...${{ steps.upstream.outputs.sha }}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 23. Update SHA only after successful deployment
+      - name: Update upstream SHA marker
+        if: steps.check.outputs.needed == 'true' && success()
+        working-directory: sub-store-workers
+        run: |
+          echo "${{ steps.upstream.outputs.sha }}" > .upstream-sha
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add .upstream-sha
+
+          git commit \
+            -m "chore: sync upstream to ${{ steps.upstream.outputs.version }} [skip ci]" \
+            || exit 0
+
+          git push
+
+      # 24. Bark success
+      - name: Bark notify success
+        if: steps.check.outputs.needed == 'true' && success() && secrets.BARK_KEY != ''
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+        run: |
+          curl -s \
+            "https://api.day.app/${BARK_KEY}/Sub-Store%20${{ steps.upstream.outputs.version }}/Workers%20%2B%20Pages%20deployed"
+
+      # 25. Bark failure
+      - name: Bark notify failure
+        if: failure() && secrets.BARK_KEY != ''
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          VER="${UPSTREAM_VERSION:-unknown}"
+          TITLE="Sub-Store%20Sync%20Failed%20${VER}"
+
+          BODY=$(printf '%s' "${RUN_URL}" | sed 's/:/%3A/g; s|/|%2F|g')
+
+          curl -s "https://api.day.app/${BARK_KEY}/${TITLE}/${BODY}"
