@@ -331,7 +331,7 @@ jobs:
       - name: Health check
         if: steps.check.outputs.needed == 'true'
         run: |
-          URL="https://sub-store-workers.${{ secrets.WORKERS_SUBDOMAIN }}.workers.dev"
+          URL="https://${{ secrets.WORKERS_SUBDOMAIN }}"
 
           for i in 1 2 3; do
             sleep 10
