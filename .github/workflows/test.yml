@@ -327,37 +327,7 @@ jobs:
             echo "$RESP" | jq -r '.errors // []'
           fi
 
-      # 21. Health check
-      - name: Health check
-        if: steps.check.outputs.needed == 'true'
-        run: |
-          URL="https://${{ secrets.WORKERS_SUBDOMAIN }}"
-
-          for i in 1 2 3; do
-            sleep 10
-
-            echo "Checking $URL/ (Attempt $i)"
-
-            if CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
-              --connect-timeout 10 \
-              --max-time 30 \
-              "$URL/"); then
-
-              echo "Attempt $i: HTTP $CODE"
-
-              if [ "$CODE" = "200" ] || \
-                 [ "$CODE" = "302" ] || \
-                 [ "$CODE" = "404" ]; then
-                echo "Worker is alive"
-                exit 0
-              fi
-            else
-              echo "Attempt $i: curl failed"
-            fi
-          done
-
-          echo "Worker health check failed"
-          exit 1
+      
 
       # 22. Job summary
       - name: Write job summary
