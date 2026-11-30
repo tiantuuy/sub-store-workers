@@ -1,4 +1,4 @@
-name: Sync Upstream Sub-Store
+name: test
 
 on:
   schedule:
@@ -336,15 +336,23 @@ jobs:
           for i in 1 2 3; do
             sleep 10
 
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL/")
+            echo "Checking $URL/ (Attempt $i)"
 
-            echo "Attempt $i: HTTP $CODE"
+            if CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+              --connect-timeout 10 \
+              --max-time 30 \
+              "$URL/"); then
 
-            if [ "$CODE" = "200" ] || \
-               [ "$CODE" = "302" ] || \
-               [ "$CODE" = "404" ]; then
-              echo "Worker is alive"
-              exit 0
+              echo "Attempt $i: HTTP $CODE"
+
+              if [ "$CODE" = "200" ] || \
+                 [ "$CODE" = "302" ] || \
+                 [ "$CODE" = "404" ]; then
+                echo "Worker is alive"
+                exit 0
+              fi
+            else
+              echo "Attempt $i: curl failed"
             fi
           done
 
