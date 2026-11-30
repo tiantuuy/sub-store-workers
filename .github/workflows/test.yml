@@ -86,7 +86,7 @@ jobs:
       # 6. Setup Node
       - name: Setup Node
         if: steps.check.outputs.needed == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -349,7 +349,14 @@ jobs:
               echo "**Diff:** https://github.com/sub-store-org/Sub-Store/compare/${{ steps.last.outputs.sha }}...${{ steps.upstream.outputs.sha }}"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
+      - name: Delete Workflow Runs
+        uses: Mattraks/delete-workflow-runs@v2.1.0
+        env:
+          token: ${{ secrets.GITHUB_TOKEN }}
+        with:
+         repository: ${{ github.repository }}
+         retain_days: 1
+         keep_minimum_runs: 0
       # 23. Update SHA only after successful deployment
       - name: Update upstream SHA marker
         if: steps.check.outputs.needed == 'true' && success()
