@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      actions: write
 
     env:
       BARK_KEY: ${{ secrets.BARK_KEY }}
