@@ -237,8 +237,50 @@ const peggyPrecompilePlugin = {
                         format: 'commonjs',
                     });
 
-                    // 构建替代模块
+                    // 提取原文件中的命名导出（除了 default）
+                    // 包括完整的函数/常量声明源码，因为 peggy.generate()
+                    // 只处理语法字符串，不处理语法字符串之外的代码
+                    const namedExports = []; // { name, source }
+
+                    // 匹配 export function name(...) { ... }
+                    const exportFuncRegex = /export\s+function\s+([a-zA-Z_$][\w$]*)\s*\([^)]*\)\s*\{/g;
+                    let match;
+                    while ((match = exportFuncRegex.exec(source)) !== null) {
+                        const name = match[1];
+                        if (name !== 'default') {
+                            // 找到匹配的闭合花括号
+                            const startPos = match.index;
+                            const braceStart = source.indexOf('{', startPos);
+                            let depth = 0;
+                            let endPos = braceStart;
+                            for (let i = braceStart; i < source.length; i++) {
+                                if (source[i] === '{') depth++;
+                                else if (source[i] === '}') {
+                                    depth--;
+                                    if (depth === 0) {
+                                        endPos = i + 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            // 去掉开头的 export 关键字，避免与末尾的 export { ... } 重复
+                            const fnSource = source.slice(startPos, endPos).replace(/^export\s+/, '');
+                            namedExports.push({
+                                name,
+                                source: fnSource
+                            });
+                        }
+                    }
+
+                    // 构建替代模块，保留命名导出
+                    const exportDeclarations = namedExports.map(e => e.source).join('\n');
+                    const exportNames = namedExports.map(e => e.name);
+                    const exportNamed = exportNames.length > 0
+                        ? `\nexport { ${exportNames.join(', ')} };`
+                        : '';
+
                     const contents = `
+${exportDeclarations}
 let parser;
 export default function getParser() {
     if (!parser) {
@@ -250,7 +292,7 @@ export default function getParser() {
         })();
     }
     return parser;
-}
+}${exportNamed}
 `;
                     console.log(
                         `[peggy-precompile] Pre-compiled: ${path.basename(args.path)}`,
